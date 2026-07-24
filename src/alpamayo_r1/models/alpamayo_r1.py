@@ -245,16 +245,20 @@ class AlpamayoR1(ReasoningVLA):
         delta = vlm_outputs.rope_deltas + offset[:, None]
         position_ids += delta.to(position_ids.device)
 
-        # modify the attention_masks to remove padding tokens
-        attention_mask = torch.zeros(
-            (b_star, 1, n_diffusion_tokens, prompt_cache.get_seq_length() + n_diffusion_tokens),
-            dtype=torch.float32,
-            device=device,
-        )
+        # modify the attention_masks to remove padding tokens. The masked key
+        # range is identical across every query row (offset[i]:-n_diffusion_tokens
+        # for all of sample i's n_diffusion_tokens queries), so this is really
+        # just a per-key padding mask -- expressed here in the standard 2D
+        # (batch, kv_len) boolean form every attn_implementation expects,
+        # rather than a hand-built dense 4D additive-bias tensor. The latter
+        # breaks flash_attention_2 specifically: its padding fast path
+        # (_get_unpad_data/_upad_input) hard-requires a 2D 1=valid/0=invalid
+        # mask and does `mask.sum(-1)` / `nonzero()` on whatever it's given,
+        # silently producing out-of-bounds indices on a 4D float bias tensor.
+        kv_len = prompt_cache.get_seq_length() + n_diffusion_tokens
+        attention_mask = torch.ones((b_star, kv_len), dtype=torch.bool, device=device)
         for i in range(b_star):
-            attention_mask[i, :, :, offset[i] : -n_diffusion_tokens] = torch.finfo(
-                attention_mask.dtype
-            ).min
+            attention_mask[i, offset[i] : -n_diffusion_tokens] = False
 
         forward_kwargs = {}
         if self.config.expert_non_causal_attention:
