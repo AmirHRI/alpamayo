@@ -28,6 +28,8 @@ from alpamayo_r1.action_space import ActionSpace
 from alpamayo_r1.models.base_model import ReasoningVLA
 from alpamayo_r1.config import AlpamayoR1Config
 from alpamayo_r1.diffusion.base import BaseDiffusion
+from alpamayo_r1.models.hybrid_cache import crop_cache, prime_cache
+from alpamayo_r1.models.multimodal_inputs import build_extra_vlm_kwargs
 from alpamayo_r1.models.token_utils import (
     StopAfterEOS,
     extract_text_tokens,
@@ -196,6 +198,11 @@ class AlpamayoR1(ReasoningVLA):
             generation_config=generation_config,
             stopping_criteria=stopping_criteria,
             logits_processor=logits_processor,
+            # Pre-armed so `crop_cache` below can roll this cache back correctly
+            # after each diffusion step, whether or not `self.vlm` has any
+            # linear-attention (e.g. Qwen 3.5 Gated-DeltaNet) layers.
+            past_key_values=prime_cache(self.vlm.config),
+            **build_extra_vlm_kwargs(self.vlm, input_ids),
             **tokenized_data,
         )
         vlm_outputs.rope_deltas = self.vlm.model.rope_deltas
@@ -277,7 +284,7 @@ class AlpamayoR1(ReasoningVLA):
                 **forward_kwargs,
             )
             # crop the prompt cache to remove the newly added tokens
-            prompt_cache.crop(prefill_seq_len)
+            crop_cache(prompt_cache, prefill_seq_len)
             last_hidden = expert_out_base.last_hidden_state  # (b*, Tf, hidden_size)
             last_hidden = last_hidden[:, -n_diffusion_tokens:]
             pred = self.action_out_proj(last_hidden).view(

@@ -22,12 +22,22 @@ import einops
 import hydra.utils as hyu
 import torch
 from transformers import (
+    AutoConfig,
     AutoProcessor,
     PretrainedConfig,
     PreTrainedModel,
     Qwen3VLConfig,
     Qwen3VLForConditionalGeneration,
 )
+
+try:
+    from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+except ImportError:
+    # Qwen 3.5 requires transformers>=5.2; older pins used by the qwenvl3-only
+    # recipes don't have it, and vlm_backend resolution below falls back to
+    # "qwenvl3" for any vlm_name_or_path they use, so this is safe to skip.
+    Qwen3_5Config = None
+    Qwen3_5ForConditionalGeneration = None
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +361,22 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
 
         return tokenizer
 
+    @staticmethod
+    def _resolve_vlm_backend(config: ReasoningVLAConfig) -> str:
+        """Resolve which VLM backend to use.
+
+        Honors an explicit `config.vlm_backend` override (e.g. "qwen3_5") if
+        it names a backend other than the default; otherwise auto-detects
+        from `vlm_name_or_path`'s own `model_type` so existing callers (which
+        all pass the default "qwenvl3") don't need any config changes.
+        """
+        if config.vlm_backend and config.vlm_backend != "qwenvl3":
+            return config.vlm_backend
+        model_type = AutoConfig.from_pretrained(config.vlm_name_or_path).model_type
+        if model_type == "qwen3_5" and Qwen3_5ForConditionalGeneration is not None:
+            return "qwen3_5"
+        return "qwenvl3"
+
     def _initialize_vlm_backbone(
         self,
         config: ReasoningVLAConfig,
@@ -361,6 +387,8 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
         if "vlm" in pretrained_modules:
             self.vlm = pretrained_modules["vlm"]
             self.original_vocab_size = original_vocab_size
+        elif self._resolve_vlm_backend(config) == "qwen3_5":
+            self._initialize_qwen3_5_vlm(config)
         else:
             self._initialize_qwenvl3_vlm(config)
 
@@ -379,6 +407,25 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
         vlm_config.text_config.vocab_size = config.vocab_size
         vlm_config.vocab_size = config.vocab_size
         self.vlm = Qwen3VLForConditionalGeneration(vlm_config)
+
+    def _initialize_qwen3_5_vlm(self, config: ReasoningVLAConfig) -> None:
+        """Initialize Qwen 3.5 VLM backbone.
+
+        Qwen 3.5 uses Qwen3_5ForConditionalGeneration from transformers>=5.2.
+        Its text decoder mixes Gated-DeltaNet (linear-attention) layers with
+        regular attention layers (see `layer_types` on `Qwen3_5TextConfig`);
+        the KV cache this produces is handled generically by
+        `alpamayo_r1.models.hybrid_cache`, not by this method.
+        """
+        vlm_config = Qwen3_5Config.from_pretrained(
+            config.vlm_name_or_path,
+            dtype=config.model_dtype,
+            attn_implementation=config.attn_implementation,
+        )
+        self.original_vocab_size = vlm_config.text_config.vocab_size
+        vlm_config.text_config.vocab_size = config.vocab_size
+        vlm_config.vocab_size = config.vocab_size
+        self.vlm = Qwen3_5ForConditionalGeneration(vlm_config)
 
     def _initialize_trajectory_tokenizers(
         self, config: ReasoningVLAConfig, pretrained_modules: dict[str, Any]
@@ -408,8 +455,15 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
         """Load submodules with pretrained submodules and initialize the model."""
         pretrained_modules = {}
 
-        # Load VLM
-        vlm = Qwen3VLForConditionalGeneration.from_pretrained(
+        # Load VLM, dispatching on the same resolved backend as
+        # `_initialize_vlm_backbone` so an explicit `vlm_backend` override or
+        # an auto-detected Qwen 3.5 checkpoint both use the right class.
+        vlm_cls = (
+            Qwen3_5ForConditionalGeneration
+            if cls._resolve_vlm_backend(config) == "qwen3_5"
+            else Qwen3VLForConditionalGeneration
+        )
+        vlm = vlm_cls.from_pretrained(
             config.vlm_name_or_path,
             dtype=config.model_dtype,
             attn_implementation=config.attn_implementation,
@@ -437,9 +491,20 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
 
     def get_input_embeddings(self) -> torch.nn.Module:
         """Get the input embeddings of the model."""
-        return self.vlm.language_model.embed_tokens
+        return self.vlm.get_input_embeddings()
 
-    def tie_weights(self) -> None:
-        """Delegate weight tying to the nested VLM model."""
+    def tie_weights(
+        self,
+        recompute_mapping: bool = False,
+        missing_keys: list[str] | None = None,
+        unexpected_keys: list[str] | None = None,
+    ) -> None:
+        """Delegate weight tying to the nested VLM model.
+
+        Accepts (and ignores) `recompute_mapping`/`missing_keys`/`unexpected_keys`
+        since transformers>=5.2's `PreTrainedModel.init_weights` calls
+        `self.tie_weights(recompute_mapping=False)` -- a transformers v5 API
+        addition, unrelated to which VLM backend is in use.
+        """
         if hasattr(self.vlm, "tie_weights"):
             self.vlm.tie_weights()
